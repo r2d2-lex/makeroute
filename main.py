@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 SET_NAME = "bypass_vpn"
+MAX_ELEMENTS = 1000000
 
 def make_range_dict(file_name:str) -> list:
     result = []
@@ -23,37 +24,62 @@ def add_ranges_to_ipset(ip_ranges=None):
         print('Отсутствует список...')
         sys.exit(1)
 
-    commands_to_run = []
-
+    print("Шаг 1: Преобразование диапазонов в CIDR...")
+    all_cidrs = []
     for _range in ip_ranges:
         try:
-            # Разделяем строку на начало и конец диапазона
+            if '-' not in _range:
+                continue
             start_ip, end_ip = _range.split('-')
-
-            # Преобразуем диапазон в список CIDR сетей
             cidrs = ipaddress.summarize_address_range(
                 ipaddress.ip_address(start_ip.strip()),
                 ipaddress.ip_address(end_ip.strip())
             )
-
-            for cidr in cidrs:
-                # Формируем команду для ipset
-                cmd = f"sudo ipset add {SET_NAME} {cidr}"
-                commands_to_run.append(cmd)
+            all_cidrs.extend(cidrs)
         except Exception as e:
-            print(f"Ошибка при обработке диапазона {_range}: {e}")
+            print(f"Ошибка в строке {_range}: {e}")
 
-    # 1. Сначала убедимся, что сет создан (ignore errors if already exists)
-    print(f"Создание сета {SET_NAME}...")
-    subprocess.run(["sudo", "ipset", "create", SET_NAME, "hash:net", "-!", "exist"], check=False)
+    print(f"Получено первичных CIDR: {len(all_cidrs)}")
 
-    # 2. Выполняем команды добавления
-    for cmd in commands_to_run:
-        print(f"Выполняю: {cmd}")
-        # Используем shell=True, так как команда содержит sudo и пробелы
-        subprocess.run(cmd, shell=True)
+    print("Шаг 2: Агрегация (схлопывание) сетей...")
+    # collapse_addresses объединяет соседние сети в более крупные блоки
+    collapsed_cidrs = list(ipaddress.collapse_addresses(all_cidrs))
+    print(
+        f"После агрегации осталось: {len(collapsed_cidrs)} (Экономия: {len(all_cidrs) - len(collapsed_cidrs)} записей)")
 
-    print("\nГотово! Все диапазоны добавлены.")
+    # Подготовка команд для ipset restore
+    # Формат для restore: "add set имя_сета адрес"
+    restore_data = []
+    for cidr in collapsed_cidrs:
+        restore_data.append(f"add {SET_NAME} {cidr}")
+
+    full_payload = "\n".join(restore_data)
+
+    print(f"Шаг 3: Подготовка сета {SET_NAME} с лимитом {MAX_ELEMENTS}...")
+    # Создаем сет с увеличенным maxelem
+    subprocess.run([
+        "sudo", "ipset", "create", SET_NAME, "hash:net",
+        f"maxelem={MAX_ELEMENTS}", "-!", "exist"
+    ], check=False)
+
+    input('Press enter to continue...')
+    print("Шаг 4: Быстрая загрузка данных через ipset restore...")
+    try:
+        # Передаем все данные одним потоком в stdin ipset restore
+        process = subprocess.Popen(
+            ["sudo", "ipset", "restore"],
+            stdin=subprocess.PIPE,
+            text=True
+        )
+        process.communicate(input=full_payload)
+
+        if process.returncode == 0:
+            print("\nУспех! Все данные загружены мгновенно.")
+        else:
+            print(f"\nОшибка при выполнении ipset restore. Код возврата: {process.returncode}")
+
+    except Exception as e:
+        print(f"Критическая ошибка при загрузке: {e}")
 
 
 if __name__ == "__main__":
