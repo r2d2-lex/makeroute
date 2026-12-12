@@ -12,3 +12,9 @@ sudo ip rule add fwmark 0x1 table 100
 sudo ip route add default via 192.168.0.1 dev enp1s0 table 100
 sudo ip route flush cache
 ```
+
+
+Если хотите, чтобы весь помеченный трафик автоматически выходил с адресом физического интерфейса, добавьте маскарадинг:
+```shell
+sudo iptables -t nat -I POSTROUTING 1 -m mark --mark 0x1 -o enp1s0 -j MASQUERADE
+```
